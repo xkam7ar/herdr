@@ -1247,12 +1247,15 @@ impl App {
         id: String,
         params: PaneReportAgentSessionParams,
     ) -> String {
-        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
         let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
             return invalid_agent(id);
         };
+        let previous_agent_session = self
+            .pane_info(ws_idx, pane_id)
+            .and_then(|pane| pane.agent_session);
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
             session_ref: crate::agent_resume::session_ref_from_report(
@@ -1268,6 +1271,12 @@ impl App {
                 params.session_start_source,
             ),
         });
+        if self
+            .pane_info(ws_idx, pane_id)
+            .is_some_and(|pane| pane.agent_session != previous_agent_session)
+        {
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
 
         encode_success(id, ResponseResult::Ok {})
     }
@@ -1947,6 +1956,47 @@ mod tests {
     fn metadata_error_code(response: &str) -> String {
         let response: ErrorResponse = serde_json::from_str(response).unwrap();
         response.error.code
+    }
+
+    fn pane_updated_event_count(app: &App) -> usize {
+        app.event_hub
+            .events_after(0)
+            .iter()
+            .filter(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated)
+            .count()
+    }
+
+    #[test]
+    fn pane_session_report_emits_update_only_when_session_changes() {
+        let (mut app, pane_id) = app_with_test_workspace();
+
+        app.handle_pane_report_agent_session(
+            "session".into(),
+            PaneReportAgentSessionParams {
+                pane_id: pane_id.clone(),
+                source: "herdr:pi".into(),
+                agent: "pi".into(),
+                seq: Some(1),
+                agent_session_id: Some("pi-session".into()),
+                agent_session_path: None,
+                session_start_source: Some("startup".into()),
+            },
+        );
+        assert_eq!(pane_updated_event_count(&app), 1);
+
+        app.handle_pane_report_agent_session(
+            "same-session".into(),
+            PaneReportAgentSessionParams {
+                pane_id,
+                source: "herdr:pi".into(),
+                agent: "pi".into(),
+                seq: Some(2),
+                agent_session_id: Some("pi-session".into()),
+                agent_session_path: None,
+                session_start_source: None,
+            },
+        );
+        assert_eq!(pane_updated_event_count(&app), 1);
     }
 
     #[tokio::test]
