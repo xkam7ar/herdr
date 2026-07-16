@@ -66,6 +66,8 @@ pub(crate) struct ClientConnection {
     pub(crate) host_mouse_capture_active: Option<bool>,
     /// Temporary files staged from this client's local clipboard image pastes.
     pub(crate) staged_clipboard_files: Vec<PathBuf>,
+    /// Total bytes represented by this client's staged clipboard image files.
+    pub(crate) staged_clipboard_bytes: usize,
     /// Channels for sending framed ServerMessage data to the client writer thread.
     pub(crate) writer: Option<ClientWriter>,
 }
@@ -128,6 +130,7 @@ impl ClientConnection {
             pane_graphics_render_pending: false,
             host_mouse_capture_active: None,
             staged_clipboard_files: Vec::new(),
+            staged_clipboard_bytes: 0,
             writer,
         }
     }

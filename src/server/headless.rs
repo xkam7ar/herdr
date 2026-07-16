@@ -1584,10 +1584,27 @@ impl HeadlessServer {
         extension: &str,
         data: &[u8],
     ) -> std::io::Result<String> {
+        let client = self.clients.get(&client_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "clipboard image client disconnected",
+            )
+        })?;
+        let next_staged_bytes = crate::server::clipboard_image::next_client_staged_bytes(
+            client.staged_clipboard_files.len(),
+            client.staged_clipboard_bytes,
+            data.len(),
+        )?;
         let staged = crate::server::clipboard_image::stage(client_id, extension, data)?;
-        if let Some(client) = self.clients.get_mut(&client_id) {
-            client.staged_clipboard_files.push(staged.path);
-        }
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            crate::server::clipboard_image::remove_files(vec![staged.path]);
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "clipboard image client disconnected",
+            ));
+        };
+        client.staged_clipboard_bytes = next_staged_bytes;
+        client.staged_clipboard_files.push(staged.path);
         info!(client_id, bytes = data.len(), path = %staged.paste_text, "staged client clipboard image");
         Ok(staged.paste_text)
     }

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STAGED_CLIPBOARD_IMAGE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT: usize = 32;
+pub(crate) const MAX_STAGED_CLIPBOARD_BYTES_PER_CLIENT: usize =
+    crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD * 4;
 
 pub(crate) struct StagedClipboardImage {
     pub(crate) path: PathBuf,
@@ -36,7 +39,11 @@ pub(crate) fn stage(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
-        file.write_all(data)?;
+        if let Err(err) = file.write_all(data) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
         return Ok(StagedClipboardImage {
             paste_text: path.to_string_lossy().into_owned(),
             path,
@@ -47,6 +54,27 @@ pub(crate) fn stage(
         io::ErrorKind::AlreadyExists,
         "failed to allocate unique clipboard image staging path",
     ))
+}
+
+pub(crate) fn next_client_staged_bytes(
+    file_count: usize,
+    current_bytes: usize,
+    new_bytes: usize,
+) -> io::Result<usize> {
+    if file_count >= MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT {
+        return Err(io::Error::other(format!(
+            "clipboard image staging is limited to {MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT} files per client"
+        )));
+    }
+    let next_bytes = current_bytes
+        .checked_add(new_bytes)
+        .ok_or_else(|| io::Error::other("clipboard image staging byte count overflow"))?;
+    if next_bytes > MAX_STAGED_CLIPBOARD_BYTES_PER_CLIENT {
+        return Err(io::Error::other(format!(
+            "clipboard image staging is limited to {MAX_STAGED_CLIPBOARD_BYTES_PER_CLIENT} bytes per client"
+        )));
+    }
+    Ok(next_bytes)
 }
 
 pub(crate) fn remove_files(paths: Vec<PathBuf>) {
@@ -143,5 +171,13 @@ mod tests {
         assert_eq!(sanitize_extension("jpeg"), "jpg");
         assert_eq!(sanitize_extension("webp"), "webp");
         assert_eq!(sanitize_extension("sh"), "png");
+    }
+
+    #[test]
+    fn client_staging_budget_bounds_files_and_bytes() {
+        assert_eq!(next_client_staged_bytes(0, 10, 20).unwrap(), 30);
+        assert!(next_client_staged_bytes(MAX_STAGED_CLIPBOARD_FILES_PER_CLIENT, 0, 1).is_err());
+        assert!(next_client_staged_bytes(0, MAX_STAGED_CLIPBOARD_BYTES_PER_CLIENT, 1).is_err());
+        assert!(next_client_staged_bytes(0, usize::MAX, 1).is_err());
     }
 }
