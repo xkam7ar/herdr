@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tracing::warn;
 
@@ -17,6 +19,8 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "update",
     "worktrees",
 ];
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn app_dir_name() -> &'static str {
     if cfg!(debug_assertions) {
@@ -98,6 +102,157 @@ fn read_optional_config(path: &Path) -> std::io::Result<Option<String>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+pub(crate) fn read_config_for_update(path: &Path) -> std::io::Result<String> {
+    Ok(read_optional_config(path)?.unwrap_or_default())
+}
+
+// Follow a config symlink so atomic replacement updates the target without
+// replacing a stow-managed link. Canonicalization cannot handle dangling links.
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        };
+        if !metadata.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let link = std::fs::read_link(&current)?;
+        current = if link.is_absolute() {
+            link
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(link)
+        };
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "config path contains too many symlinks",
+    ))
+}
+
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+fn can_set_private_permissions(root: &Path, directory: &Path) -> bool {
+    let Ok(relative) = directory.strip_prefix(root) else {
+        return false;
+    };
+    if root
+        .components()
+        .chain(relative.components())
+        .any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+
+    let mut current = root.to_path_buf();
+    for component in std::iter::once(None).chain(relative.components().map(Some)) {
+        if let Some(component) = component {
+            current.push(component.as_os_str());
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn create_config_parent(target: &Path) -> std::io::Result<()> {
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let root = config_dir();
+    if can_set_private_permissions(&root, parent) {
+        // `root` is Herdr-owned. Do not change the mode of XDG_CONFIG_HOME itself.
+        create_private_dir_all(&root)?;
+        if parent != root {
+            create_private_dir_all(parent)?;
+        }
+        Ok(())
+    } else {
+        std::fs::create_dir_all(parent)
+    }
+}
+
+struct PendingConfigFile {
+    path: PathBuf,
+}
+
+impl Drop for PendingConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn create_pending_config_file(
+    target: &Path,
+) -> std::io::Result<(PendingConfigFile, std::fs::File)> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+
+    for _ in 0..128 {
+        let sequence = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{name}.tmp-{}-{sequence}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((PendingConfigFile { path }, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique config temporary file",
+    ))
+}
+
+pub(crate) fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
+    let target = resolve_write_target(path)?;
+    create_config_parent(&target)?;
+    let (pending, mut file) = create_pending_config_file(&target)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    crate::platform::replace_file_preserving_destination(&pending.path, &target)?;
+    Ok(())
 }
 
 impl Config {
@@ -582,6 +737,182 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_config_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "herdr-config-io-{name}-{}-{}",
+                std::process::id(),
+                CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ))
+            .join("config.toml")
+    }
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.name, previous);
+            } else {
+                std::env::remove_var(self.name);
+            }
+        }
+    }
+
+    #[test]
+    fn config_updates_only_treat_missing_files_as_empty() {
+        let path = temp_config_path("read-errors");
+        assert_eq!(read_config_for_update(&path).unwrap(), "");
+
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(read_config_for_update(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn config_writes_replace_the_file_without_leaving_temporary_files() {
+        let path = temp_config_path("atomic-replace");
+        write_config_file(&path, "[ui]\nmouse_capture = true\n").unwrap();
+        write_config_file(&path, "[ui]\nmouse_capture = false\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[ui]\nmouse_capture = false\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_writes_keep_xdg_parent_mode_and_make_herdr_data_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let base = temp_config_path("private-dir")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &base);
+        let _override_path = EnvVarGuard::remove(CONFIG_PATH_ENV_VAR);
+
+        let path = config_path();
+        write_config_file(&path, "onboarding = false\n").unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(config_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_config_write_preserves_symlinks() {
+        let path = temp_config_path("symlink");
+        let target = path.with_file_name("target.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&target, "onboarding = true\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        write_config_file(&path, "onboarding = false\n").unwrap();
+
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "onboarding = false\n"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_outside_config_does_not_change_target_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let base = temp_config_path("escaping-symlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let xdg = base.join("xdg");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(xdg.join(app_dir_name())).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg);
+        let _override_path = EnvVarGuard::remove(CONFIG_PATH_ENV_VAR);
+        let path = config_path();
+        std::os::unix::fs::symlink(
+            Path::new("..")
+                .join("..")
+                .join("outside")
+                .join("config.toml"),
+            &path,
+        )
+        .unwrap();
+
+        write_config_file(&path, "onboarding = false\n").unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+            "onboarding = false\n"
+        );
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn upsert_top_level_bool_replaces_existing_value() {

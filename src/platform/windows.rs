@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     mem::{size_of, MaybeUninit},
-    path::PathBuf,
-    ptr::{copy_nonoverlapping, null_mut},
+    path::{Path, PathBuf},
+    ptr::{copy_nonoverlapping, null, null_mut},
 };
 
 use windows_sys::{
@@ -13,6 +13,7 @@ use windows_sys::{
             CloseHandle, GlobalFree, LocalFree, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
             STATUS_SUCCESS, UNICODE_STRING,
         },
+        Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH},
         System::{
             Console::GetConsoleWindow,
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -39,6 +40,67 @@ use windows_sys::{
 use super::{ClipboardImage, ForegroundJob, Signal};
 
 const STILL_ACTIVE: u32 = 259;
+
+pub(crate) fn replace_file_preserving_destination(
+    replacement: &Path,
+    destination: &Path,
+) -> std::io::Result<()> {
+    if !destination.exists() {
+        return std::fs::rename(replacement, destination);
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut backup_name = replacement.as_os_str().to_os_string();
+    backup_name.push(".backup");
+    let backup = PathBuf::from(backup_name);
+    if backup.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("replacement backup already exists: {}", backup.display()),
+        ));
+    }
+    let destination_wide = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let replacement_wide = replacement
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let backup_wide = backup
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let replaced = unsafe {
+        ReplaceFileW(
+            destination_wide.as_ptr(),
+            replacement_wide.as_ptr(),
+            backup_wide.as_ptr(),
+            REPLACEFILE_WRITE_THROUGH,
+            null(),
+            null(),
+        )
+    };
+    if replaced == 0 {
+        let replace_error = std::io::Error::last_os_error();
+        if !destination.exists() && backup.exists() {
+            if let Err(restore_error) = std::fs::rename(&backup, destination) {
+                return Err(std::io::Error::other(format!(
+                    "{replace_error}; failed to restore replacement backup at {}: {restore_error}",
+                    backup.display()
+                )));
+            }
+        }
+        Err(replace_error)
+    } else {
+        let _ = std::fs::remove_file(backup);
+        Ok(())
+    }
+}
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     true

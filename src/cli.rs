@@ -127,11 +127,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
     }
 
     let path = crate::config::config_path();
-    let content = if path.exists() {
-        std::fs::read_to_string(&path)?
-    } else {
-        String::new()
-    };
+    let content = crate::config::read_config_for_update(&path)?;
     if let Err(err) = content.parse::<toml::Value>() {
         eprintln!(
             "config file at {} is invalid TOML: {err}. Fix it before changing the update channel.",
@@ -153,10 +149,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
         );
         return Ok(1);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, updated)?;
+    crate::config::write_config_file(&path, &updated)?;
     println!(
         "Herdr update channel set to {channel} in {}.",
         path.display()
@@ -334,7 +327,7 @@ fn config_reset_keys(args: &[String]) -> std::io::Result<i32> {
 
     let backup_path = key_config_backup_path(&path);
     std::fs::copy(&path, &backup_path)?;
-    std::fs::write(&path, updated)?;
+    crate::config::write_config_file(&path, &updated)?;
 
     println!("Created backup: {}", backup_path.display());
     println!(
