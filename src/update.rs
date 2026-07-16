@@ -14,11 +14,11 @@ use std::fs;
 use std::fs::{File, OpenOptions};
 #[cfg(not(windows))]
 use std::io;
-use std::io::Write;
 #[cfg(not(windows))]
-use std::io::{BufRead, BufReader, IsTerminal, Read, Seek};
+use std::io::{BufRead, BufReader, IsTerminal, Seek};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,9 @@ const MISE_INSTALLS_DIR_ENV: &str = "MISE_INSTALLS_DIR";
 const FAKE_UPDATE_VERSION_ENV: &str = "HERDR_FAKE_UPDATE_VERSION";
 const FAKE_UPDATE_NOTES_VERSION_ENV: &str = "HERDR_FAKE_UPDATE_NOTES_VERSION";
 const DEFAULT_FAKE_UPDATE_NOTES_VERSION: &str = "0.3.0";
+const MAX_UPDATE_MANIFEST_BYTES: u64 = 1024 * 1024;
+#[cfg(not(windows))]
+const MAX_UPDATE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(not(windows))]
 const SERVER_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
@@ -293,11 +296,78 @@ fn fetch_preview_manifest() -> Result<PreviewManifest, String> {
     fetch_json_manifest(PREVIEW_UPDATE_MANIFEST_URL)
 }
 
-fn fetch_json_manifest<T>(url: &str) -> Result<T, String>
-where
-    T: serde::de::DeserializeOwned,
-{
-    let output = Command::new("curl")
+fn copy_reader_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    max_bytes: u64,
+    description: &str,
+) -> Result<u64, String> {
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|err| format!("failed to read {description}: {err}"))?;
+        if read == 0 {
+            return Ok(total);
+        }
+        let next_total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| format!("{description} size overflow"))?;
+        if next_total > max_bytes {
+            return Err(format!(
+                "{description} exceeds the {max_bytes}-byte download limit"
+            ));
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|err| format!("failed to write {description}: {err}"))?;
+        total = next_total;
+    }
+}
+
+fn terminate_and_reap(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
+}
+
+fn copy_child_stdout_bounded(
+    child: &mut Child,
+    writer: &mut impl Write,
+    max_bytes: u64,
+    description: &str,
+) -> Result<(ExitStatus, u64), String> {
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate_and_reap(child);
+        return Err(format!("failed to capture {description}"));
+    };
+
+    let copied = copy_reader_bounded(&mut stdout, writer, max_bytes, description);
+    drop(stdout);
+    let bytes = match copied {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            terminate_and_reap(child);
+            return Err(err);
+        }
+    };
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            terminate_and_reap(child);
+            return Err(format!("failed to wait for {description} download: {err}"));
+        }
+    };
+    Ok((status, bytes))
+}
+
+fn fetch_url_bounded(url: &str, max_bytes: u64, description: &str) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("curl")
         .args([
             "-sfL",
             "--retry",
@@ -308,15 +378,25 @@ where
             "20",
             url,
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("curl failed: {e}"))?;
+    let mut body = Vec::with_capacity(64 * 1024);
+    let (status, _) = copy_child_stdout_bounded(&mut child, &mut body, max_bytes, description)?;
 
-    if !output.status.success() {
-        return Err("failed to fetch update manifest".into());
+    if !status.success() {
+        return Err(format!("failed to fetch {description}"));
     }
+    Ok(body)
+}
 
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("failed to parse update manifest JSON: {e}"))
+fn fetch_json_manifest<T>(url: &str) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let body = fetch_url_bounded(url, MAX_UPDATE_MANIFEST_BYTES, "update manifest")?;
+
+    serde_json::from_slice(&body).map_err(|e| format!("failed to parse update manifest JSON: {e}"))
 }
 
 fn handle_manifest_announcement(version: &str, value: Option<&serde_json::Value>) {
@@ -510,26 +590,12 @@ fn homebrew_update_from_formula_json(
 
 fn check_homebrew_latest() -> Result<Option<Version>, String> {
     let current = Version::current();
-
-    let output = Command::new("curl")
-        .args([
-            "-sfL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "10",
-            HOMEBREW_FORMULA_API_URL,
-        ])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-
-    if !output.status.success() {
-        return Err("failed to fetch Homebrew formula JSON".into());
-    }
-
-    homebrew_update_from_formula_json(&output.stdout, &current)
+    let body = fetch_url_bounded(
+        HOMEBREW_FORMULA_API_URL,
+        MAX_UPDATE_MANIFEST_BYTES,
+        "Homebrew formula JSON",
+    )?;
+    homebrew_update_from_formula_json(&body, &current)
 }
 
 // ---------------------------------------------------------------------------
@@ -636,17 +702,6 @@ fn create_owned_update_temp(parent: &Path) -> Result<OwnedUpdateTemp, String> {
     create_owned_update_temp_from_paths(parent, paths)
 }
 
-#[cfg(not(windows))]
-fn terminate_and_reap(child: &mut Child) {
-    match child.try_wait() {
-        Ok(Some(_)) => {}
-        Ok(None) | Err(_) => {
-            let _ = child.kill();
-        }
-    }
-    let _ = child.wait();
-}
-
 /// Download a release to a prepared executable temp file without touching the running server.
 #[cfg(not(windows))]
 fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
@@ -657,31 +712,36 @@ fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
 
     // Download the exact asset URL (pinned to the release we checked)
     let mut child = Command::new("curl")
-        .args(["-sfL", "--max-time", "120"])
+        .args([
+            "-sfL",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &MAX_UPDATE_ARTIFACT_BYTES.to_string(),
+        ])
         .arg(&release.download_url)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("download failed: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture update download".to_string())?;
-    if let Err(err) = std::io::copy(&mut stdout, &mut temp.file) {
-        drop(stdout);
-        terminate_and_reap(&mut child);
-        return Err(format!("failed to write downloaded update: {err}"));
-    }
-    drop(stdout);
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(err) => {
-            terminate_and_reap(&mut child);
-            return Err(format!("failed to wait for update download: {err}"));
-        }
-    };
+    let (status, downloaded_bytes) = copy_child_stdout_bounded(
+        &mut child,
+        &mut temp.file,
+        MAX_UPDATE_ARTIFACT_BYTES,
+        "update artifact",
+    )?;
 
     if !status.success() {
         return Err("download failed".into());
+    }
+    let file_size = temp
+        .file
+        .metadata()
+        .map_err(|err| format!("failed to inspect downloaded update: {err}"))?
+        .len();
+    if file_size != downloaded_bytes || file_size > MAX_UPDATE_ARTIFACT_BYTES {
+        return Err(format!(
+            "downloaded update size {file_size} exceeds the {MAX_UPDATE_ARTIFACT_BYTES}-byte limit"
+        ));
     }
 
     if let Some(expected) = &release.sha256 {
@@ -2478,6 +2538,27 @@ mod tests {
     }
 
     #[test]
+    fn bounded_stream_accepts_exact_limit_and_rejects_one_byte_over() {
+        let mut exact_reader = std::io::Cursor::new(b"12345678");
+        let mut exact_output = Vec::new();
+        assert_eq!(
+            copy_reader_bounded(&mut exact_reader, &mut exact_output, 8, "test body").unwrap(),
+            8
+        );
+        assert_eq!(exact_output, b"12345678");
+
+        let mut oversized_reader = std::io::Cursor::new(b"123456789");
+        let mut oversized_output = Vec::new();
+        let err = copy_reader_bounded(&mut oversized_reader, &mut oversized_output, 8, "test body")
+            .unwrap_err();
+        assert!(
+            err.contains("8-byte download limit"),
+            "unexpected error: {err}"
+        );
+        assert!(oversized_output.is_empty());
+    }
+
+    #[test]
     fn update_temp_creation_retries_without_touching_collisions() {
         use std::os::unix::fs::{symlink, MetadataExt};
 
@@ -2520,6 +2601,31 @@ mod tests {
         assert!(!owned_path.exists());
         assert_eq!(fs::read(&old_predictable).unwrap(), b"old sentinel");
         assert_eq!(fs::read(&symlink_target).unwrap(), b"target sentinel");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_download_reaps_child_and_removes_owned_partial_file() {
+        let root = unique_test_dir("bounded-child");
+        fs::create_dir_all(&root).unwrap();
+        let temp_path = root.join("owned-partial");
+        let mut temp = create_owned_update_temp_from_paths(&root, [temp_path.clone()]).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "while :; do printf 1234567890; done"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let err = copy_child_stdout_bounded(&mut child, &mut temp.file, 16, "update artifact")
+            .unwrap_err();
+        assert!(
+            err.contains("16-byte download limit"),
+            "unexpected error: {err}"
+        );
+        assert!(child.try_wait().unwrap().is_some(), "child was not reaped");
+
+        drop(temp);
+        assert!(!temp_path.exists());
         let _ = fs::remove_dir_all(root);
     }
 
