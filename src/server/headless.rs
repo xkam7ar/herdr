@@ -1397,7 +1397,9 @@ impl HeadlessServer {
 
     fn remove_client(&mut self, client_id: u64) -> bool {
         let was_foreground = self.foreground_client_id == Some(client_id);
-        self.send_client_graphics_cleanup(client_id);
+        // Removal must not recursively try to remove the same client when its queue is already
+        // closed or full. At this point cleanup is best effort and removal must continue.
+        self.send_client_graphics_cleanup(client_id, false);
         let removed = self.clients.remove(&client_id);
         if let Some(removed) = removed {
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
@@ -1439,7 +1441,7 @@ impl HeadlessServer {
         }
     }
 
-    fn send_client_graphics_cleanup(&mut self, client_id: u64) {
+    fn send_client_graphics_cleanup(&mut self, client_id: u64, remove_on_failure: bool) {
         let (writer, bytes) = match self.clients.get_mut(&client_id) {
             Some(client) => {
                 let bytes = client.graphics_cache.clear_bytes();
@@ -1456,13 +1458,21 @@ impl HeadlessServer {
         let Ok(serialized) = Self::frame_server_message(&ServerMessage::Graphics { bytes }) else {
             return;
         };
-        let _ = writer.control.send(serialized);
+        if writer.control.send(serialized).is_err() {
+            debug!(
+                client_id,
+                "client writer channel closed during graphics cleanup"
+            );
+            if remove_on_failure {
+                self.remove_client_and_resize_if_needed(client_id);
+            }
+        }
     }
 
     fn send_all_clients_graphics_cleanup(&mut self) {
         let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
         for client_id in client_ids {
-            self.send_client_graphics_cleanup(client_id);
+            self.send_client_graphics_cleanup(client_id, true);
         }
     }
 
@@ -2452,7 +2462,7 @@ impl HeadlessServer {
     fn disconnect_all_clients_for_handoff(&mut self) {
         let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
         for client_id in client_ids {
-            self.send_client_graphics_cleanup(client_id);
+            self.send_client_graphics_cleanup(client_id, true);
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
@@ -2619,7 +2629,7 @@ impl HeadlessServer {
             self.app.state.detach_requested = false;
             info!(client_id, "client detach requested via keybind");
 
-            self.send_client_graphics_cleanup(client_id);
+            self.send_client_graphics_cleanup(client_id, true);
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
@@ -6425,6 +6435,27 @@ next_tab = ""
             cursor.as_ref().is_none_or(|cursor| !cursor.visible),
             "cursor: {cursor:?}"
         );
+    }
+
+    #[test]
+    fn removing_client_with_closed_cleanup_queue_does_not_recurse() {
+        let mut server = test_headless_server();
+        let (writer, control_rx, _render_rx) = test_client_writer();
+        drop(control_rx);
+        let mut client = ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        );
+        client.graphics_cache.test_mark_non_empty();
+        server.clients.insert(1, client);
+
+        assert!(!server.remove_client(1));
+        assert!(!server.clients.contains_key(&1));
     }
 
     #[test]

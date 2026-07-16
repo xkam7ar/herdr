@@ -41,6 +41,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
 /// Maximum structured input events accepted in one client message.
 const MAX_INPUT_EVENT_BATCH: usize = 4096;
+/// Maximum number of reliable messages buffered for one slow client.
+const MAX_CLIENT_CONTROL_QUEUE_ITEMS: usize = 64;
+/// Maximum bytes buffered by the reliable queue for one slow client.
+/// This still allows one maximum-size graphics frame.
+const MAX_CLIENT_CONTROL_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Channels owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
@@ -189,6 +194,7 @@ struct ClientWriterQueue {
 #[derive(Debug, Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
+    control_bytes: usize,
     render: Option<Vec<u8>>,
     senders: usize,
     writer_alive: bool,
@@ -227,6 +233,17 @@ impl ClientWriterQueue {
         if !state.writer_alive {
             return Err(SendError(data));
         }
+        let Some(next_bytes) = state.control_bytes.checked_add(data.len()) else {
+            return Err(SendError(data));
+        };
+        if state.control.len() >= MAX_CLIENT_CONTROL_QUEUE_ITEMS
+            || next_bytes > MAX_CLIENT_CONTROL_QUEUE_BYTES
+        {
+            // Reliable messages cannot be dropped or reordered. Returning an
+            // error makes the server disconnect this slow client instead.
+            return Err(SendError(data));
+        }
+        state.control_bytes = next_bytes;
         state.control.push_back(data);
         self.ready.notify_one();
         Ok(())
@@ -249,6 +266,7 @@ impl ClientWriterQueue {
         let mut state = self.lock_state();
         loop {
             if let Some(data) = state.control.pop_front() {
+                state.control_bytes = state.control_bytes.saturating_sub(data.len());
                 return Some(ClientWriteItem::Control(data));
             }
             if let Some(data) = state.render.take() {
@@ -831,6 +849,43 @@ mod tests {
             writer.render.try_send(second),
             Err(TrySendError::Full(_))
         ));
+    }
+
+    #[test]
+    fn client_writer_queue_rejects_control_item_overload() {
+        let (writer, queue) = test_queue_writer();
+        for _ in 0..MAX_CLIENT_CONTROL_QUEUE_ITEMS {
+            writer.control.send(vec![b'x']).expect("control item fits");
+        }
+
+        assert!(matches!(writer.control.send(vec![b'y']), Err(SendError(_))));
+        assert_eq!(
+            queue.lock_state().control.len(),
+            MAX_CLIENT_CONTROL_QUEUE_ITEMS
+        );
+    }
+
+    #[test]
+    fn client_writer_queue_rejects_control_byte_overload() {
+        let (writer, queue) = test_queue_writer();
+        queue.lock_state().control_bytes = MAX_CLIENT_CONTROL_QUEUE_BYTES;
+
+        assert!(matches!(writer.control.send(vec![b'x']), Err(SendError(_))));
+        assert!(queue.lock_state().control.is_empty());
+    }
+
+    #[test]
+    fn client_writer_queue_releases_control_bytes_after_receive() {
+        let (writer, queue) = test_queue_writer();
+        let message = vec![b'x'; 32];
+        writer
+            .control
+            .send(message.clone())
+            .expect("control item fits");
+        assert_eq!(queue.lock_state().control_bytes, message.len());
+
+        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(message)));
+        assert_eq!(queue.lock_state().control_bytes, 0);
     }
 
     #[test]
