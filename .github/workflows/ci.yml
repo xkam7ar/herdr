@@ -163,6 +163,15 @@ jobs:
           Invoke-Checked cargo @("fmt", "--check")
           Invoke-CargoWithZigCacheRecovery @("clippy", "--bin", "herdr", "--locked", "--target", "x86_64-pc-windows-msvc", "--", "-D", "warnings")
           Invoke-Checked cargo @("test", "--locked", "--target", "x86_64-pc-windows-msvc", "--bin", "herdr", "windows_")
+          foreach ($test in @(
+            "idle_named_pipe_peer_is_not_treated_as_closed",
+            "disconnected_named_pipe_peer_is_treated_as_closed",
+            "home_dir_uses_userprofile_when_home_is_missing",
+            "pane_shell_ignores_shell_env_on_windows",
+            "process_pty_bytes_ignores_prompt_like_output_on_previous_line"
+          )) {
+            Invoke-Checked cargo @("test", "--locked", "--target", "x86_64-pc-windows-msvc", "--bin", "herdr", $test)
+          }
           Invoke-Checked cargo @("test", "--locked", "--target", "x86_64-pc-windows-msvc", "--bin", "herdr", "server::client_transport::tests")
           Invoke-Checked cargo @("build", "--locked", "--target", "x86_64-pc-windows-msvc")
 
