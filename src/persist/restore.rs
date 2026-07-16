@@ -61,8 +61,15 @@ type RestoredTab = (
 );
 type RestoreFailures<T> = (T, usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestoredWorkspaceFocus {
+    pub active: Option<usize>,
+    pub selected: usize,
+}
+
 /// Restore workspaces from a snapshot. Each pane gets a fresh shell in its saved cwd.
-pub fn restore(
+#[cfg(test)]
+fn restore(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
     rows: u16,
@@ -75,8 +82,37 @@ pub fn restore(
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
 ) -> RestoredSession {
+    restore_with_focus(
+        snapshot,
+        history,
+        rows,
+        cols,
+        scrollback_limit_bytes,
+        default_shell,
+        shell_mode,
+        resume_agents_on_restore,
+        events,
+        render_notify,
+        render_dirty,
+    )
+    .0
+}
+
+pub(crate) fn restore_with_focus(
+    snapshot: &SessionSnapshot,
+    history: Option<&SessionHistorySnapshot>,
+    rows: u16,
+    cols: u16,
+    scrollback_limit_bytes: usize,
+    default_shell: &str,
+    shell_mode: crate::config::ShellModeConfig,
+    resume_agents_on_restore: bool,
+    events: mpsc::Sender<AppEvent>,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<AtomicBool>,
+) -> (RestoredSession, RestoredWorkspaceFocus) {
     let mut imported_panes = HashMap::new();
-    restore_with_imports(
+    let (restored, source_indices) = restore_with_imports(
         snapshot,
         history,
         rows,
@@ -88,7 +124,14 @@ pub fn restore(
         events,
         render_notify,
         render_dirty,
-    )
+    );
+    let focus = RestoredWorkspaceFocus {
+        active: snapshot
+            .active
+            .and_then(|active| remap_compacted_index(active, &source_indices)),
+        selected: remap_compacted_index(snapshot.selected, &source_indices).unwrap_or(0),
+    };
+    (restored, focus)
 }
 
 #[cfg(unix)]
@@ -198,7 +241,7 @@ fn restore_with_imports_strict(
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
 ) -> std::io::Result<RestoredSession> {
-    let (restored, failed_imports) = restore_with_imports_and_failures(
+    let (restored, failed_imports, _source_indices) = restore_with_imports_and_failures(
         snapshot,
         history,
         rows,
@@ -237,8 +280,8 @@ fn restore_with_imports(
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
-) -> RestoredSession {
-    restore_with_imports_and_failures(
+) -> (RestoredSession, Vec<usize>) {
+    let (restored, _failed_imports, source_indices) = restore_with_imports_and_failures(
         snapshot,
         history,
         rows,
@@ -250,8 +293,8 @@ fn restore_with_imports(
         events,
         render_notify,
         render_dirty,
-    )
-    .0
+    );
+    (restored, source_indices)
 }
 
 fn restore_with_imports_and_failures(
@@ -266,12 +309,13 @@ fn restore_with_imports_and_failures(
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
-) -> RestoreFailures<RestoredSession> {
+) -> (RestoredSession, usize, Vec<usize>) {
     let mut workspaces = Vec::new();
     let mut terminals = HashMap::new();
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
+    let mut source_indices = Vec::new();
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
@@ -297,10 +341,23 @@ fn restore_with_imports_and_failures(
             }
             terminal_runtimes.extend(restored_runtimes);
             workspaces.push(workspace);
+            source_indices.push(idx);
         }
     }
     crate::workspace::reserve_workspace_ids(&workspaces);
-    ((workspaces, terminals, terminal_runtimes), failed_imports)
+    (
+        (workspaces, terminals, terminal_runtimes),
+        failed_imports,
+        source_indices,
+    )
+}
+
+fn remap_compacted_index(saved: usize, source_indices: &[usize]) -> Option<usize> {
+    source_indices
+        .iter()
+        .position(|&source| source == saved)
+        .or_else(|| source_indices.iter().position(|&source| source > saved))
+        .or_else(|| source_indices.len().checked_sub(1))
 }
 
 fn restore_workspace(
@@ -352,6 +409,7 @@ fn restore_workspace(
         .unwrap_or(1)
         .max(snap.next_public_tab_number);
     let mut failed_imports = 0;
+    let mut tab_source_indices = Vec::new();
 
     for (idx, tab_snap) in snap.tabs.iter().enumerate() {
         let tab_number = snap.public_tab_numbers.get(idx).copied().unwrap_or(idx + 1);
@@ -396,6 +454,7 @@ fn restore_workspace(
         terminals.extend(restored_terminals);
         terminal_runtimes.extend(restored_runtimes);
         tabs.push(tab);
+        tab_source_indices.push(idx);
     }
 
     if tabs.is_empty() {
@@ -418,7 +477,7 @@ fn restore_workspace(
             public_pane_numbers,
             next_public_pane_number,
             next_public_tab_number,
-            active_tab: snap.active_tab.min(tabs.len().saturating_sub(1)),
+            active_tab: remap_compacted_index(snap.active_tab, &tab_source_indices).unwrap_or(0),
             tabs,
             #[cfg(test)]
             test_runtimes: HashMap::new(),
@@ -975,6 +1034,19 @@ mod tests {
             resolve_restored_pane(Some(1), &id_map, &surviving, &pane_ids),
             Some(first)
         );
+    }
+
+    #[test]
+    fn compacted_focus_indices_follow_the_original_workspace_or_tab() {
+        // A failed earlier sibling must not move focus to the next item.
+        assert_eq!(remap_compacted_index(1, &[1, 2]), Some(0));
+        // If the target itself fails, prefer the next neighbor.
+        assert_eq!(remap_compacted_index(1, &[0, 2]), Some(1));
+        // If there is no next neighbor, use the previous survivor.
+        assert_eq!(remap_compacted_index(2, &[0, 1]), Some(1));
+        // A failed later sibling must not move an earlier target.
+        assert_eq!(remap_compacted_index(1, &[0, 1]), Some(1));
+        assert_eq!(remap_compacted_index(0, &[]), None);
     }
 
     #[test]
