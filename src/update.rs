@@ -11,11 +11,14 @@ use std::env;
 #[cfg(not(windows))]
 use std::fs;
 #[cfg(not(windows))]
-use std::io;
+use std::fs::{File, OpenOptions};
 #[cfg(not(windows))]
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io;
+use std::io::Write;
+#[cfg(not(windows))]
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 #[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
@@ -536,16 +539,112 @@ fn check_homebrew_latest() -> Result<Option<Version>, String> {
 #[cfg(not(windows))]
 struct DownloadedUpdate {
     current_exe: PathBuf,
-    tmp_path: Option<PathBuf>,
+    temp: Option<OwnedUpdateTemp>,
 }
 
 #[cfg(not(windows))]
-impl Drop for DownloadedUpdate {
-    fn drop(&mut self) {
-        if let Some(tmp_path) = self.tmp_path.take() {
-            let _ = fs::remove_file(tmp_path);
+struct OwnedUpdateTemp {
+    path: PathBuf,
+    file: File,
+}
+
+#[cfg(not(windows))]
+impl OwnedUpdateTemp {
+    fn path_is_owned(&self) -> io::Result<bool> {
+        let path_metadata = fs::symlink_metadata(&self.path)?;
+        let file_metadata = self.file.metadata()?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(path_metadata.file_type().is_file()
+                && path_metadata.dev() == file_metadata.dev()
+                && path_metadata.ino() == file_metadata.ino())
+        }
+
+        #[cfg(not(unix))]
+        Ok(path_metadata.file_type().is_file())
+    }
+
+    fn require_owned_path(&self) -> Result<(), String> {
+        match self.path_is_owned() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("downloaded update temp path was replaced".into()),
+            Err(err) => Err(format!(
+                "failed to verify downloaded update temp path: {err}"
+            )),
         }
     }
+}
+
+#[cfg(not(windows))]
+impl Drop for OwnedUpdateTemp {
+    fn drop(&mut self) {
+        if self.path_is_owned().unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn create_owned_update_temp_from_paths(
+    parent: &Path,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<OwnedUpdateTemp, String> {
+    for path in paths {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok(OwnedUpdateTemp { path, file }),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "install directory not writable: {} ({err}). Try running with appropriate permissions.",
+                    parent.display()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "could not create a unique update file in {}",
+        parent.display()
+    ))
+}
+
+#[cfg(not(windows))]
+fn create_owned_update_temp(parent: &Path) -> Result<OwnedUpdateTemp, String> {
+    let mut random = File::open("/dev/urandom")
+        .map_err(|err| format!("failed to generate update temp file name: {err}"))?;
+    let mut paths = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let mut nonce = [0u8; 16];
+        random
+            .read_exact(&mut nonce)
+            .map_err(|err| format!("failed to generate update temp file name: {err}"))?;
+        let suffix = nonce
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        paths.push(parent.join(format!(".herdr-update-{suffix}.tmp")));
+    }
+    create_owned_update_temp_from_paths(parent, paths)
+}
+
+#[cfg(not(windows))]
+fn terminate_and_reap(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
 }
 
 /// Download a release to a prepared executable temp file without touching the running server.
@@ -554,38 +653,42 @@ fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
     let current_exe = env::current_exe().map_err(|e| format!("can't find current binary: {e}"))?;
 
     let parent = current_exe.parent().ok_or("can't find binary directory")?;
-
-    // Check write permissions early
-    let test_path = parent.join(".herdr-write-test");
-    if let Err(e) = fs::write(&test_path, b"") {
-        let _ = fs::remove_file(&test_path);
-        return Err(format!(
-            "install directory not writable: {} ({}). Try running with appropriate permissions.",
-            parent.display(),
-            e
-        ));
-    }
-    let _ = fs::remove_file(&test_path);
-
-    // Unique temp file (avoids races with concurrent instances)
-    let tmp_path = parent.join(format!(".herdr-update-{}.tmp", std::process::id()));
+    let mut temp = create_owned_update_temp(parent)?;
 
     // Download the exact asset URL (pinned to the release we checked)
-    let status = Command::new("curl")
-        .args(["-sfL", "--max-time", "120", "-o"])
-        .arg(&tmp_path)
+    let mut child = Command::new("curl")
+        .args(["-sfL", "--max-time", "120"])
         .arg(&release.download_url)
-        .status()
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("download failed: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture update download".to_string())?;
+    if let Err(err) = std::io::copy(&mut stdout, &mut temp.file) {
+        drop(stdout);
+        terminate_and_reap(&mut child);
+        return Err(format!("failed to write downloaded update: {err}"));
+    }
+    drop(stdout);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            terminate_and_reap(&mut child);
+            return Err(format!("failed to wait for update download: {err}"));
+        }
+    };
 
     if !status.success() {
-        let _ = fs::remove_file(&tmp_path);
         return Err("download failed".into());
     }
 
     if let Some(expected) = &release.sha256 {
-        if let Err(e) = crate::checksum::verify_sha256(&tmp_path, expected) {
-            let _ = fs::remove_file(&tmp_path);
+        temp.file
+            .rewind()
+            .map_err(|err| format!("failed to rewind downloaded update: {err}"))?;
+        if let Err(e) = crate::checksum::verify_sha256_reader(&mut temp.file, expected) {
             return Err(format!(
                 "downloaded update checksum verification failed: {e}"
             ));
@@ -597,30 +700,30 @@ fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(e) = temp.file.set_permissions(fs::Permissions::from_mode(0o755)) {
             return Err(format!("chmod failed: {e}"));
         }
     }
+    temp.require_owned_path()?;
 
     Ok(DownloadedUpdate {
         current_exe,
-        tmp_path: Some(tmp_path),
+        temp: Some(temp),
     })
 }
 
 #[cfg(not(windows))]
 fn install_downloaded_update(mut update: DownloadedUpdate) -> Result<(), String> {
-    let tmp_path = update
-        .tmp_path
+    let temp = update
+        .temp
         .take()
         .ok_or("downloaded update temp file is missing")?;
+    temp.require_owned_path()?;
 
     // Atomic replace — rename over the current binary.
     // On Linux, the running process keeps its fd to the old inode.
     // Next launch picks up the new file.
-    if let Err(e) = fs::rename(&tmp_path, &update.current_exe) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(e) = fs::rename(&temp.path, &update.current_exe) {
         return Err(format!("failed to replace binary: {e}"));
     }
 
@@ -2260,6 +2363,17 @@ mod tests {
         ))
     }
 
+    fn unique_test_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "herdr-update-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
     fn spawn_accept_loop(path: &Path) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = UnixListener::bind(path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -2361,6 +2475,52 @@ mod tests {
         assert_eq!(Version::parse("1.2"), None);
         assert_eq!(Version::parse("abc"), None);
         assert_eq!(Version::parse(""), None);
+    }
+
+    #[test]
+    fn update_temp_creation_retries_without_touching_collisions() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let root = unique_test_dir("owned-temp");
+        fs::create_dir_all(&root).unwrap();
+        let write_test = root.join(".herdr-write-test");
+        let old_predictable = root.join(format!(".herdr-update-{}.tmp", std::process::id()));
+        let symlink_target = root.join("symlink-target");
+        let colliding_symlink = root.join("colliding-symlink");
+        let owned_path = root.join("owned-temp");
+        fs::write(&write_test, b"write-test sentinel").unwrap();
+        fs::write(&old_predictable, b"old sentinel").unwrap();
+        fs::write(&symlink_target, b"target sentinel").unwrap();
+        symlink(&symlink_target, &colliding_symlink).unwrap();
+
+        let owned = create_owned_update_temp_from_paths(
+            &root,
+            [
+                old_predictable.clone(),
+                colliding_symlink.clone(),
+                owned_path.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(owned.path, owned_path);
+        assert_eq!(fs::read(&write_test).unwrap(), b"write-test sentinel");
+        assert_eq!(fs::read(&old_predictable).unwrap(), b"old sentinel");
+        assert_eq!(fs::read(&symlink_target).unwrap(), b"target sentinel");
+        assert!(fs::symlink_metadata(&colliding_symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(owned.file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            owned.file.metadata().unwrap().ino(),
+            fs::metadata(&owned_path).unwrap().ino()
+        );
+
+        drop(owned);
+        assert!(!owned_path.exists());
+        assert_eq!(fs::read(&old_predictable).unwrap(), b"old sentinel");
+        assert_eq!(fs::read(&symlink_target).unwrap(), b"target sentinel");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -7,6 +7,11 @@ use std::{
 use sha2::{Digest, Sha256};
 
 pub(crate) fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    verify_sha256_reader(&mut file, expected)
+}
+
+pub(crate) fn verify_sha256_reader(reader: &mut impl Read, expected: &str) -> io::Result<()> {
     let expected = expected.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(io::Error::new(
@@ -15,7 +20,7 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
         ));
     }
 
-    let actual = file_sha256(path)?;
+    let actual = reader_sha256(reader)?;
     if actual != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -25,12 +30,11 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn file_sha256(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+fn reader_sha256(reader: &mut impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
