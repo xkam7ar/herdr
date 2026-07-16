@@ -3055,6 +3055,21 @@ impl AppState {
 
         let pane_terminal_id = self.terminal_id_for_pane(ws_idx, pane_id);
         let workspace_terminal_ids = self.terminal_ids_for_workspace(ws_idx);
+        let workspace_count_before = self.workspaces.len();
+        let tab_count_before = self.workspaces[ws_idx].tabs.len();
+        let context_menu_targets_dead_pane = self.context_menu.as_ref().is_some_and(|menu| {
+            matches!(
+                &menu.kind,
+                crate::app::state::ContextMenuKind::Pane {
+                    pane_id: target_pane_id,
+                    source_pane_id,
+                    ..
+                } if *target_pane_id == pane_id
+                    || source_pane_id
+                        .as_ref()
+                        .is_some_and(|source_pane_id| *source_pane_id == pane_id)
+            )
+        });
         self.pane_id_aliases.retain(|_, alias| *alias != pane_id);
         self.public_pane_id_aliases
             .retain(|_, alias| *alias != pane_id);
@@ -3085,6 +3100,24 @@ impl AppState {
             }
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
+        }
+
+        let indexed_collection_compacted = self.workspaces.len() < workspace_count_before
+            || self
+                .workspaces
+                .get(ws_idx)
+                .is_some_and(|workspace| workspace.tabs.len() < tab_count_before);
+        // Context menus store workspace and tab vector indices as well as pane IDs. Dismiss a
+        // menu when one of its references becomes stale, while preserving unrelated pane menus.
+        if (indexed_collection_compacted || context_menu_targets_dead_pane)
+            && self.mode == Mode::ContextMenu
+            && self.context_menu.take().is_some()
+        {
+            self.mode = if self.active.is_some() {
+                Mode::Terminal
+            } else {
+                Mode::Navigate
+            };
         }
     }
 }
@@ -4204,6 +4237,25 @@ mod tests {
     }
 
     #[test]
+    fn pane_died_dismisses_context_menu_with_stored_indices() {
+        let mut state = app_with_workspaces(&["removed", "menu-target"]);
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        state.context_menu = Some(crate::app::state::ContextMenuState {
+            kind: crate::app::state::ContextMenuKind::Workspace { ws_idx: 1 },
+            x: 0,
+            y: 0,
+            list: crate::app::state::MenuListState::new(0),
+        });
+        state.mode = Mode::ContextMenu;
+
+        state.handle_pane_died(pane_id);
+
+        assert!(state.context_menu.is_none());
+        assert_eq!(state.mode, Mode::Terminal);
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
     fn pane_died_last_workspace_enters_navigate() {
         let mut state = app_with_workspaces(&["only"]);
         state.mode = Mode::Terminal;
@@ -4221,10 +4273,75 @@ mod tests {
         let mut state = app_with_workspaces(&["test"]);
         let second_id = state.workspaces[0].test_split(Direction::Horizontal);
         state.ensure_test_terminals();
+        state.context_menu = Some(crate::app::state::ContextMenuState {
+            kind: crate::app::state::ContextMenuKind::Workspace { ws_idx: 0 },
+            x: 0,
+            y: 0,
+            list: crate::app::state::MenuListState::new(0),
+        });
+        state.mode = Mode::ContextMenu;
 
         state.handle_pane_died(second_id);
 
         assert_eq!(state.workspaces.len(), 1);
+        assert_eq!(state.workspaces[0].panes.len(), 1);
+        assert!(state.context_menu.is_some());
+        assert_eq!(state.mode, Mode::ContextMenu);
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_dismisses_menu_targeting_the_dead_pane() {
+        let mut state = app_with_workspaces(&["test"]);
+        let first_id = state.workspaces[0].tabs[0].root_pane;
+        let second_id = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        state.context_menu = Some(crate::app::state::ContextMenuState {
+            kind: crate::app::state::ContextMenuKind::Pane {
+                ws_idx: 0,
+                tab_idx: 0,
+                pane_id: second_id,
+                source_pane_id: Some(first_id),
+                has_manual_label: false,
+            },
+            x: 0,
+            y: 0,
+            list: crate::app::state::MenuListState::new(0),
+        });
+        state.mode = Mode::ContextMenu;
+
+        state.handle_pane_died(second_id);
+
+        assert!(state.context_menu.is_none());
+        assert_eq!(state.mode, Mode::Terminal);
+        assert_eq!(state.workspaces[0].panes.len(), 1);
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_dismisses_menu_using_the_dead_source_pane() {
+        let mut state = app_with_workspaces(&["test"]);
+        let first_id = state.workspaces[0].tabs[0].root_pane;
+        let second_id = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        state.context_menu = Some(crate::app::state::ContextMenuState {
+            kind: crate::app::state::ContextMenuKind::Pane {
+                ws_idx: 0,
+                tab_idx: 0,
+                pane_id: first_id,
+                source_pane_id: Some(second_id),
+                has_manual_label: false,
+            },
+            x: 0,
+            y: 0,
+            list: crate::app::state::MenuListState::new(0),
+        });
+        state.mode = Mode::ContextMenu;
+
+        state.handle_pane_died(second_id);
+
+        assert!(state.context_menu.is_none());
+        assert_eq!(state.mode, Mode::Terminal);
         assert_eq!(state.workspaces[0].panes.len(), 1);
         state.assert_invariants_for_test();
     }
