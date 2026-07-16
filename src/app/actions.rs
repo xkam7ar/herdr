@@ -3075,13 +3075,21 @@ impl AppState {
                 }
             } else {
                 if let Some(active) = self.active {
-                    if active >= self.workspaces.len() {
-                        self.active = Some(self.workspaces.len() - 1);
-                    }
+                    self.active = Some(if active > ws_idx {
+                        active - 1
+                    } else if active == ws_idx {
+                        ws_idx.min(self.workspaces.len() - 1)
+                    } else {
+                        active
+                    });
                 }
-                if self.selected >= self.workspaces.len() {
-                    self.selected = self.workspaces.len() - 1;
-                }
+                self.selected = if self.selected > ws_idx {
+                    self.selected - 1
+                } else if self.selected == ws_idx {
+                    ws_idx.min(self.workspaces.len() - 1)
+                } else {
+                    self.selected
+                };
             }
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
@@ -4200,6 +4208,24 @@ mod tests {
 
         assert_eq!(state.workspaces.len(), 1);
         assert_eq!(state.workspaces[0].custom_name.as_deref(), Some("b"));
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_background_workspace_preserves_active_and_selected_identity() {
+        let mut state = app_with_workspaces(&["removed", "selected", "active"]);
+        state.active = Some(2);
+        state.selected = 1;
+        let active_id = state.workspaces[2].id.clone();
+        let selected_id = state.workspaces[1].id.clone();
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+
+        state.handle_pane_died(pane_id);
+
+        assert_eq!(state.active, Some(1));
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.workspaces[state.active.unwrap()].id, active_id);
+        assert_eq!(state.workspaces[state.selected].id, selected_id);
         state.assert_invariants_for_test();
     }
 
