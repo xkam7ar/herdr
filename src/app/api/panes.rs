@@ -1140,6 +1140,7 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let previous_visible_label = self.pane_info(ws_idx, pane_id).and_then(|pane| pane.label);
         let Some(terminal_id) = self
             .state
             .workspaces
@@ -1152,12 +1153,24 @@ impl App {
         let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        match params.label.map(|label| label.trim().to_string()) {
-            Some(label) if !label.is_empty() => terminal.set_manual_label(label),
-            _ => terminal.clear_manual_label(),
+        let label = params
+            .label
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty());
+        let changed = terminal.manual_label != label;
+        if changed {
+            match label {
+                Some(label) => terminal.set_manual_label(label),
+                None => terminal.clear_manual_label(),
+            }
+            self.state.mark_session_dirty();
         }
-        self.state.mark_session_dirty();
-        let pane = self.pane_info(ws_idx, pane_id).unwrap();
+        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        if pane.label != previous_visible_label {
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
 
         encode_success(id, ResponseResult::PaneInfo { pane })
     }
@@ -1947,6 +1960,37 @@ mod tests {
     fn metadata_error_code(response: &str) -> String {
         let response: ErrorResponse = serde_json::from_str(response).unwrap();
         response.error.code
+    }
+
+    fn pane_updated_event_count(app: &App) -> usize {
+        app.event_hub
+            .events_after(0)
+            .iter()
+            .filter(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated)
+            .count()
+    }
+
+    #[test]
+    fn pane_rename_emits_update_only_when_label_changes() {
+        let (mut app, pane_id) = app_with_test_workspace();
+
+        app.handle_pane_rename(
+            "rename".into(),
+            PaneRenameParams {
+                pane_id: pane_id.clone(),
+                label: Some("reviewer".into()),
+            },
+        );
+        assert_eq!(pane_updated_event_count(&app), 1);
+
+        app.handle_pane_rename(
+            "same-rename".into(),
+            PaneRenameParams {
+                pane_id,
+                label: Some(" reviewer ".into()),
+            },
+        );
+        assert_eq!(pane_updated_event_count(&app), 1);
     }
 
     #[tokio::test]
