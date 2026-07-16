@@ -17,6 +17,42 @@ use crate::api::subscriptions::{match_output, output_match_read_source};
 use crate::api::{ApiRequestSender, EventHub};
 use crate::ipc::LocalStream;
 
+// Keep deadline arithmetic within a signed 64-bit nanosecond range on every platform.
+const MAX_WAIT_TIMEOUT_MS: u64 = i64::MAX as u64 / 1_000_000;
+
+fn checked_wait_deadline(
+    request_id: &str,
+    timeout_ms: Option<u64>,
+) -> Result<Option<std::time::Instant>, ErrorResponse> {
+    let Some(timeout_ms) = timeout_ms else {
+        return Ok(None);
+    };
+    if timeout_ms > MAX_WAIT_TIMEOUT_MS {
+        return Err(ErrorResponse {
+            id: request_id.into(),
+            error: ErrorBody {
+                code: "invalid_timeout".into(),
+                message: format!("timeout_ms must be no greater than {MAX_WAIT_TIMEOUT_MS}"),
+            },
+        });
+    }
+
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_millis(timeout_ms))
+        .map(Some)
+        .ok_or_else(|| ErrorResponse {
+            id: request_id.into(),
+            error: ErrorBody {
+                code: "invalid_timeout".into(),
+                message: "timeout_ms cannot be represented on this platform".into(),
+            },
+        })
+}
+
+fn serialize_error_response(response: &ErrorResponse) -> std::io::Result<String> {
+    serde_json::to_string(response).map_err(std::io::Error::other)
+}
+
 pub(super) fn wait_for_output(
     request_id: String,
     params: crate::api::schema::PaneWaitForOutputParams,
@@ -25,9 +61,10 @@ pub(super) fn wait_for_output(
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
     crate::logging::api_wait_started(&request_id, &params.pane_id, params.timeout_ms);
-    let deadline = params
-        .timeout_ms
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = match checked_wait_deadline(&request_id, params.timeout_ms) {
+        Ok(deadline) => deadline,
+        Err(response) => return Ok(Some(serialize_error_response(&response)?)),
+    };
 
     let regex = match &params.r#match {
         crate::api::schema::OutputMatch::Regex { value } => match Regex::new(value) {
@@ -134,9 +171,10 @@ pub(super) fn wait_for_event(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
-    let deadline = params
-        .timeout_ms
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = match checked_wait_deadline(&request_id, params.timeout_ms) {
+        Ok(deadline) => deadline,
+        Err(response) => return Ok(Some(serialize_error_response(&response)?)),
+    };
 
     let subscription = match event_match_subscription(&request_id, params.match_event) {
         Ok(subscription) => subscription,
@@ -237,4 +275,35 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
         },
     })
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid_timeout(request_id: &str) {
+        let response = checked_wait_deadline(request_id, Some(MAX_WAIT_TIMEOUT_MS + 1))
+            .expect_err("oversized timeout should be rejected");
+        assert_eq!(response.id, request_id);
+        assert_eq!(response.error.code, "invalid_timeout");
+        assert!(response.error.message.contains("timeout_ms"));
+    }
+
+    #[test]
+    fn output_wait_rejects_unrepresentable_timeout() {
+        assert_invalid_timeout("output-wait");
+    }
+
+    #[test]
+    fn event_wait_rejects_unrepresentable_timeout() {
+        assert_invalid_timeout("event-wait");
+    }
+
+    #[test]
+    fn wait_deadline_accepts_none_and_portable_maximum() {
+        assert!(checked_wait_deadline("wait", None).unwrap().is_none());
+        assert!(checked_wait_deadline("wait", Some(MAX_WAIT_TIMEOUT_MS))
+            .unwrap()
+            .is_some());
+    }
 }
