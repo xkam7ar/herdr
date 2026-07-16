@@ -349,6 +349,10 @@ fn should_skip_process_probe_for_lifecycle_authority(
         && !foreground_group_changed(input.foreground_pgid, input.last_foreground_pgid)
 }
 
+fn should_skip_detected_state_update(process_exited: bool, manifest_requests_skip: bool) -> bool {
+    !process_exited && manifest_requests_skip
+}
+
 fn should_probe_foreground_job(input: ProcessProbeInput) -> bool {
     if input.pending_foreground_shell_clear || input.pending_restore_probe {
         return true;
@@ -794,7 +798,10 @@ fn spawn_basic_detection_task(
             last_screen_scan_detection_content_seq = current_detection_content_seq;
             let content_changed = content != last_detection_text;
             last_detection_text.clone_from(&content);
-            if !process_exited && crate::detect::should_skip_state_update(agent, &content) {
+            if should_skip_detected_state_update(
+                process_exited,
+                crate::detect::should_skip_state_update(agent, &content),
+            ) {
                 pending_idle.clear();
                 continue;
             }
@@ -2253,7 +2260,10 @@ impl PaneRuntime {
                     last_screen_scan_detection_content_seq = current_detection_content_seq;
                     let content_changed = content != last_detection_text;
                     last_detection_text.clone_from(&content);
-                    if detect::should_skip_state_update(agent, &content) {
+                    if should_skip_detected_state_update(
+                        process_exited,
+                        detect::should_skip_state_update(agent, &content),
+                    ) {
                         pending_idle.clear();
                         continue;
                     }
@@ -3589,6 +3599,13 @@ mod tests {
                 ..process_probe_input()
             }
         ));
+    }
+
+    #[test]
+    fn process_exit_overrides_manifest_skip_state_rules() {
+        assert!(should_skip_detected_state_update(false, true));
+        assert!(!should_skip_detected_state_update(true, true));
+        assert!(!should_skip_detected_state_update(false, false));
     }
 
     #[test]
