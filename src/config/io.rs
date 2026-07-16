@@ -27,68 +27,84 @@ pub fn app_dir_name() -> &'static str {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = absolute_env_dir("XDG_CONFIG_HOME") {
+        return dir.join(app_dir_name());
     }
     platform_config_dir()
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = absolute_env_dir("XDG_STATE_HOME") {
+        return dir.join(app_dir_name());
     }
     platform_state_dir()
 }
 
+fn absolute_env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+}
+
+#[cfg(windows)]
+fn unavailable_data_dir(kind: &str) -> PathBuf {
+    PathBuf::from(r"C:\Windows\System32")
+        .join(".herdr-unavailable")
+        .join(app_dir_name())
+        .join(kind)
+}
+
+#[cfg(not(windows))]
+fn unavailable_data_dir(kind: &str) -> PathBuf {
+    PathBuf::from("/")
+        .join(".herdr-unavailable")
+        .join(app_dir_name())
+        .join(kind)
+}
+
 #[cfg(windows)]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("APPDATA") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = absolute_env_dir("APPDATA") {
+        return dir.join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Roaming")
-            .join(app_dir_name());
+    if let Some(profile) = absolute_env_dir("USERPROFILE") {
+        return profile.join("AppData").join("Roaming").join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(format!(".config/{}", app_dir_name()));
+    if let Some(home) = absolute_env_dir("HOME") {
+        return home.join(format!(".config/{}", app_dir_name()));
     }
-    std::env::temp_dir().join(app_dir_name())
+    unavailable_data_dir("config")
 }
 
 #[cfg(not(windows))]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(format!(".config/{}", app_dir_name()))
+    if let Some(home) = absolute_env_dir("HOME") {
+        home.join(format!(".config/{}", app_dir_name()))
     } else {
-        std::env::temp_dir().join(app_dir_name())
+        unavailable_data_dir("config")
     }
 }
 
 #[cfg(windows)]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = absolute_env_dir("LOCALAPPDATA") {
+        return dir.join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join(app_dir_name());
+    if let Some(profile) = absolute_env_dir("USERPROFILE") {
+        return profile.join("AppData").join("Local").join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()));
+    if let Some(home) = absolute_env_dir("HOME") {
+        return home.join(format!(".local/state/{}", app_dir_name()));
     }
-    std::env::temp_dir().join(format!("{}-state", app_dir_name()))
+    unavailable_data_dir("state")
 }
 
 #[cfg(not(windows))]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()))
+    if let Some(home) = absolute_env_dir("HOME") {
+        home.join(format!(".local/state/{}", app_dir_name()))
     } else {
-        std::env::temp_dir().join(format!("{}-state", app_dir_name()))
+        unavailable_data_dir("state")
     }
 }
 
@@ -824,5 +840,59 @@ mouse_capture = false
         let (updated, removed) = remove_keybinding_config_sections(content);
         assert!(!removed);
         assert_eq!(updated, content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_config_home_values_use_a_private_absolute_fallback() {
+        struct PathEnvGuard {
+            name: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+
+        impl PathEnvGuard {
+            fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let previous = std::env::var_os(name);
+                std::env::set_var(name, value);
+                Self { name, previous }
+            }
+        }
+
+        impl Drop for PathEnvGuard {
+            fn drop(&mut self) {
+                if let Some(previous) = &self.previous {
+                    std::env::set_var(self.name, previous);
+                } else {
+                    std::env::remove_var(self.name);
+                }
+            }
+        }
+
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "herdr-config-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _home = PathEnvGuard::set("HOME", &home);
+        let _config = PathEnvGuard::set("XDG_CONFIG_HOME", "");
+        let _state = PathEnvGuard::set("XDG_STATE_HOME", "relative-state");
+
+        assert_eq!(config_dir(), home.join(".config").join(app_dir_name()));
+        assert_eq!(
+            state_dir(),
+            home.join(".local").join("state").join(app_dir_name())
+        );
+
+        std::env::set_var("XDG_CONFIG_HOME", "relative-config");
+        assert_eq!(config_dir(), home.join(".config").join(app_dir_name()));
+
+        std::env::remove_var("HOME");
+        assert_eq!(config_dir(), unavailable_data_dir("config"));
+        assert_eq!(state_dir(), unavailable_data_dir("state"));
+        assert!(!config_dir().starts_with(std::env::temp_dir()));
     }
 }
