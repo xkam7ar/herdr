@@ -1547,7 +1547,8 @@ mod tests {
         assert_eq!(create.branch, "issue/137");
         assert_eq!(
             create.checkout_path,
-            std::path::PathBuf::from("/w/herdr/issue-137")
+            std::path::PathBuf::from("/w/herdr")
+                .join(crate::worktree::branch_to_path_slug("issue/137"))
         );
         assert_eq!(create.error, None);
     }

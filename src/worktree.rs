@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 const DEFAULT_WORKTREE_PREFIX: &str = "worktree";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,11 +47,24 @@ pub(crate) fn branch_to_path_slug(branch: &str) -> String {
         }
     }
 
-    let trimmed = slug.trim_matches('-').to_string();
-    if trimmed.is_empty() {
+    let trimmed = slug.trim_matches('-');
+    let readable = if trimmed.is_empty() {
         DEFAULT_WORKTREE_PREFIX.to_string()
     } else {
-        trimmed
+        trimmed.to_string()
+    };
+    if trimmed == branch {
+        readable
+    } else {
+        let digest = Sha256::digest(branch.as_bytes());
+        let short_hash = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        // `~` is forbidden in Git refs, so this generated name cannot equal an unchanged,
+        // already-safe branch name. The longer digest also makes collisions between two lossy
+        // branch names negligible.
+        format!("{readable}~{short_hash}")
     }
 }
 
@@ -591,15 +606,36 @@ prunable stale
 
     #[test]
     fn branch_to_path_slug_makes_branch_safe_folder_name() {
+        assert!(branch_to_path_slug("worktree/brave-river").starts_with("worktree-brave-river~"));
+        assert!(branch_to_path_slug("issue/137 Worktree Spaces")
+            .starts_with("issue-137-worktree-spaces~"));
+        assert!(branch_to_path_slug("///").starts_with("worktree~"));
+    }
+
+    #[test]
+    fn branch_to_path_slug_keeps_safe_lowercase_names_unchanged() {
+        assert_eq!(branch_to_path_slug("feature-a"), "feature-a");
+        assert_eq!(branch_to_path_slug("issue-137"), "issue-137");
+    }
+
+    #[test]
+    fn branch_to_path_slug_distinguishes_lossy_names_stably() {
+        let slash = branch_to_path_slug("feature/a");
+        let dash = branch_to_path_slug("feature-a");
+        assert_ne!(slash, dash);
+        assert_eq!(slash, branch_to_path_slug("feature/a"));
+        assert!(slash.contains('~'));
+
+        let valid_collision_candidate = slash.replacen('~', "-", 1);
         assert_eq!(
-            branch_to_path_slug("worktree/brave-river"),
-            "worktree-brave-river"
+            branch_to_path_slug(&valid_collision_candidate),
+            valid_collision_candidate
         );
-        assert_eq!(
-            branch_to_path_slug("issue/137 Worktree Spaces"),
-            "issue-137-worktree-spaces"
-        );
-        assert_eq!(branch_to_path_slug("///"), "worktree");
+        assert_ne!(slash, valid_collision_candidate);
+
+        let uppercase = branch_to_path_slug("Feature-A");
+        assert_ne!(uppercase, dash);
+        assert_eq!(uppercase, branch_to_path_slug("Feature-A"));
     }
 
     #[test]
@@ -702,12 +738,8 @@ prunable stale
     #[test]
     fn default_checkout_path_appends_repo_and_branch_slug() {
         assert_eq!(
-            default_checkout_path(
-                Path::new("/home/me/.herdr/worktrees"),
-                "herdr",
-                "worktree/brave-river",
-            ),
-            PathBuf::from("/home/me/.herdr/worktrees/herdr/worktree-brave-river")
+            default_checkout_path(Path::new("/home/me/.herdr/worktrees"), "herdr", "feature-a",),
+            PathBuf::from("/home/me/.herdr/worktrees/herdr/feature-a")
         );
     }
 
